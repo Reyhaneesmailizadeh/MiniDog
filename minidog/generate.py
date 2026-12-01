@@ -26,26 +26,24 @@ from torchvision.utils import save_image
 
 
 from minidog.config import Stage2Config
-from minidog.dinov2 import DINOv2Encoder
 from minidog.transport import Sampler, create_transport
-from minidog.transport import encode_text, setup_text_encoder
+from minidog.transport import decode_in_chunks, encode_text, setup_text_encoder
 from minidog.transport import get_model_forward_fn
 from minidog.utils.model_utils import instantiate_from_config
+from minidog.utils.dist_utils import default_device
 from minidog.utils.train_utils import get_autocast_kwargs
 
 
 def main(args):
-    if not torch.cuda.is_available():
-        raise RuntimeError("Generation requires a GPU.")
-
     torch.backends.cuda.matmul.allow_tf32 = True
     torch.backends.cudnn.allow_tf32 = True
     torch.set_grad_enabled(False)
 
-    device = torch.device("cuda", 0)
+    device = default_device()  # CUDA, else Apple's GPU (MPS), else the CPU
     rank = 0  # single process; main_process_first() calls in setup are no-ops
+    print(f"Device: {device}")
 
-    autocast_kwargs = get_autocast_kwargs(args)
+    autocast_kwargs = get_autocast_kwargs(args, device)
 
     config: Stage2Config = OmegaConf.to_object(
         OmegaConf.merge(OmegaConf.structured(Stage2Config), OmegaConf.load(args.config))
@@ -61,9 +59,10 @@ def main(args):
     vae = instantiate_from_config(config.stage_1).to(device)
     vae.eval()
 
-    if config.repa.use_repa:
-        repa_target_encoder = DINOv2Encoder(config.training.image_size).to(device)
-        config.repa.z_dim = repa_target_encoder.embed_dim
+    ckpt = torch.load(args.checkpoint, map_location="cpu")
+    ema_weights = ckpt.get("ema", ckpt.get("model"))
+    if config.repa.use_repa:  # size the alignment projector from the checkpoint; no target encoder needed
+        config.repa.z_dim = ema_weights["repa_projector.weight"].shape[0]
 
     text_encoder = setup_text_encoder(config, rank, device)
     config.prepare_model_params()
@@ -71,8 +70,6 @@ def main(args):
     model: torch.nn.Module = instantiate_from_config(config.stage_2).to(device)
     model.eval()
 
-    ckpt = torch.load(args.checkpoint, map_location="cpu")
-    ema_weights = ckpt.get("ema", ckpt.get("model"))
     model.load_state_dict(ema_weights)
     print(f"Loaded EMA weights from {args.checkpoint} "
           f"(epoch {ckpt.get('epoch', '?')}, step {ckpt.get('step', '?')})")
@@ -123,7 +120,10 @@ def main(args):
                 )
             print(f"Loaded shared noise from {args.noise_file}")
         else:
-            all_zs = torch.randn(len(items), *latent_size, dtype=torch.float32)
+            # own generator: the draw depends only on --seed, not on how much of the global
+            # RNG stream model construction used
+            all_zs = torch.randn(len(items), *latent_size, dtype=torch.float32,
+                                 generator=torch.Generator().manual_seed(seed))
             os.makedirs(os.path.dirname(os.path.abspath(args.noise_file)), exist_ok=True)
             torch.save(all_zs, args.noise_file)
             print(f"Drew and saved shared noise to {args.noise_file} (seed {seed})")
@@ -151,11 +151,11 @@ def main(args):
         kwargs = dict(sample_model_kwargs)
         kwargs.update(context=context_in, attn_mask=attn_mask_in)
 
-        with torch.autocast(device_type="cuda", **autocast_kwargs):
+        with torch.autocast(**autocast_kwargs):
             samples = eval_sampler(zs_in, model_fn, **kwargs)[-1]
             if use_guidance:
                 samples = samples.chunk(2, dim=0)[0]
-            images = vae.decode(samples).cpu().float()
+            images = decode_in_chunks(vae, samples).cpu().float()
 
         for it, img in zip(batch, images):
             name = f"{it['breed']}_{it['stem']}"

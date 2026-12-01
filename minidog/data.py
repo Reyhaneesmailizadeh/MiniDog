@@ -131,6 +131,20 @@ def _count_tar_samples(path: Path, suffixes) -> int:
         return sum(1 for name in tf.getnames() if name.endswith(suffixes))
 
 
+REPA_FEATURE_KEYS = ("dinov2.npy", "dinov3.npy", "pe_spatial.npy", "eupe.npy")
+
+
+def cached_repa_dim(data_dir: str) -> int:
+    """Feature size of the alignment target stored in a cache of precomputed latents, read from
+    its first sample, so training can size the projector without loading the target encoder."""
+    first = sorted(Path(data_dir).glob("*.tar"))[0]
+    with tarfile.open(first) as tar:
+        for member in tar:
+            if member.name.endswith(REPA_FEATURE_KEYS):
+                return int(np.load(io.BytesIO(tar.extractfile(member).read())).shape[-1])
+    raise ValueError(f"{first} holds no alignment features ({', '.join(REPA_FEATURE_KEYS)})")
+
+
 def _shard_sample_counts(data_dir: Path, tar_files: list, suffixes=(".latent.npy",)) -> dict:
     """Get exact sample counts per shard, cached in a sidecar file keyed by (mtime, size).
 
@@ -366,7 +380,7 @@ def _prepare_dogs_loader(
         dataset,
         batch_size=batch_size,
         num_workers=actual_num_workers,
-        pin_memory=True,
+        pin_memory=torch.cuda.is_available(),
         multiprocessing_context="spawn" if actual_num_workers > 0 else None,
     )
     return DataloaderResult(
@@ -405,7 +419,7 @@ def _prepare_dogs_latents_loader(
         dataset,
         batch_size=batch_size,
         num_workers=actual_num_workers,
-        pin_memory=True,
+        pin_memory=torch.cuda.is_available(),
         multiprocessing_context="spawn" if actual_num_workers > 0 else None,
     )
     return DataloaderResult(

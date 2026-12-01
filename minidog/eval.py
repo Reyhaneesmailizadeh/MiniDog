@@ -8,11 +8,13 @@ import torch
 import torch.distributed as dist
 from dataclasses import dataclass
 from pathlib import Path
-from torch.cuda.amp import autocast
 from torch.utils.data import DataLoader, Dataset, Subset
 from torch_fidelity.feature_extractor_inceptionv3 import FeatureExtractorInceptionV3
 from tqdm import tqdm
 from typing import Dict, Optional
+
+from minidog.transport import decode_in_chunks
+from minidog.utils.dist_utils import barrier, empty_device_cache
 
 
 def fid_from_moments(mu1, sigma1, mu2, sigma2) -> float:
@@ -120,7 +122,7 @@ def evaluate_generation_distributed(
     vectors are gathered and the metrics computed on rank 0. Returns the metrics dict on
     rank 0 and None on other ranks.
     """
-    dist.barrier()
+    barrier()
     loader = create_eval_dataloader(val_dataset, rank, world_size, num_samples, batch_size)
     inception = FeatureExtractorInceptionV3(name="inception-v3-compat", features_list=['2048', 'logits_unbiased']).to(device).eval()
 
@@ -139,18 +141,18 @@ def evaluate_generation_distributed(
                 context = torch.cat([context, enc_null["tokens"]], dim=0)
                 attn_mask = torch.cat([attn_mask, enc_null["attention_mask"]], dim=0)
 
-            with autocast(**autocast_kwargs):
+            with torch.autocast(**autocast_kwargs):
                 samples = sample_fn(z, model_fn, context=context, attn_mask=attn_mask, **additional_model_kwargs)[-1]
                 if use_guidance:
                     samples = samples.chunk(2, dim=0)[0]
-                samples = vae.decode(samples).clamp(0, 1)
+                samples = decode_in_chunks(vae, samples).clamp(0, 1)
 
             feats, logits = inception(samples.mul(255).clamp(0, 255).to(dtype=torch.uint8))
             local_feats.append(feats.cpu())
             local_logits.append(logits.cpu())
 
     del inception
-    torch.cuda.empty_cache()
+    empty_device_cache(device)
 
     # all_gather needs equal sizes: pad the last rank's shard, trim after gathering
     local_feats = torch.cat(local_feats, dim=0)
@@ -160,11 +162,14 @@ def evaluate_generation_distributed(
     if pad > 0:
         local_feats = torch.cat([local_feats, local_feats.new_zeros(pad, local_feats.shape[1])])
         local_logits = torch.cat([local_logits, local_logits.new_zeros(pad, local_logits.shape[1])])
-    local_feats, local_logits = local_feats.to(device), local_logits.to(device)
-    gathered_feats = [torch.zeros_like(local_feats) for _ in range(world_size)]
-    gathered_logits = [torch.zeros_like(local_logits) for _ in range(world_size)]
-    dist.all_gather(gathered_feats, local_feats)
-    dist.all_gather(gathered_logits, local_logits)
+    if world_size > 1:
+        local_feats, local_logits = local_feats.to(device), local_logits.to(device)
+        gathered_feats = [torch.zeros_like(local_feats) for _ in range(world_size)]
+        gathered_logits = [torch.zeros_like(local_logits) for _ in range(world_size)]
+        dist.all_gather(gathered_feats, local_feats)
+        dist.all_gather(gathered_logits, local_logits)
+    else:  # one process, possibly without a process group (e.g. on Apple's GPU): nothing to gather
+        gathered_feats, gathered_logits = [local_feats], [local_logits]
 
     metrics = None
     if rank == 0:
@@ -179,5 +184,5 @@ def evaluate_generation_distributed(
         }
         print(f"[Eval] Step {global_step}: " + ", ".join(f"{k}={v:.4f}" for k, v in metrics.items()))
 
-    dist.barrier()
+    barrier()
     return metrics

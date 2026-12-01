@@ -25,6 +25,9 @@ Single-GPU usage:
         --output-dir data/dog-t2i-diffusion-data/dogs_recaptioned_latents_e2e-invae_eupe \
         --batch-size 16
 
+Without CUDA (e.g. on Apple's GPU), run the single-process form; --batch-size 8 keeps the
+memory of the three frozen models plus activations near 6 GB.
+
 Multi-GPU usage (recommended, splits shards across GPUs):
     uv run torchrun --nproc_per_node=8 -m minidog.precompute_latents_eupe \
         --config configs/pretrain_e2e-invae_128tok_mse_repa_eupe.yaml \
@@ -34,6 +37,7 @@ Multi-GPU usage (recommended, splits shards across GPUs):
 """
 
 import argparse
+import functools
 import io
 import json
 import math
@@ -51,9 +55,24 @@ from tqdm import tqdm
 from minidog.config import Stage2Config
 from minidog.eupe import DEFAULT_EUPE_MODEL, EUPEEncoder
 from minidog.precompute_latents import encode_batch_text, to_fp16_numpy
-from minidog.transport import setup_text_encoder
-from minidog.utils.dist_utils import main_process_first
+from minidog.transport import NULL_TEXT_FILE, save_null_text, setup_text_encoder
+from minidog.utils.dist_utils import default_device, main_process_first
 from minidog.utils.model_utils import instantiate_from_config
+
+
+# Module-level so DataLoader workers can pickle them: macOS starts workers with "spawn".
+def decode_sample(sample, transform):
+    image = sample.get("jpg") or sample.get("png") or sample.get("jpeg") or sample.get("webp")
+    caption_raw = sample.get("txt", b"")
+    caption = caption_raw.decode("utf-8").strip() if isinstance(caption_raw, bytes) else str(caption_raw).strip()
+    key = sample.get("__key__", "")
+    if image is None:
+        return None
+    return transform(image), caption, key
+
+
+def _not_none(x):
+    return x is not None
 
 
 def main():
@@ -74,11 +93,17 @@ def main():
     local_rank = int(os.environ.get("LOCAL_RANK", 0))
     world_size = int(os.environ.get("WORLD_SIZE", 1))
 
-    if world_size > 1:
-        dist.init_process_group(backend="nccl")
-
-    device = torch.device(f"cuda:{local_rank}")
-    torch.cuda.set_device(device)
+    if torch.cuda.is_available():
+        if world_size > 1:
+            dist.init_process_group(backend="nccl")
+        device = torch.device(f"cuda:{local_rank}")
+        torch.cuda.set_device(device)
+    else:
+        if world_size > 1:
+            raise RuntimeError("several processes need CUDA; without it run python -m minidog.precompute_latents_eupe")
+        device = default_device()  # Apple's GPU (MPS), else the CPU
+    if rank == 0:
+        print(f"Device: {device}")
 
     output_dir = Path(args.output_dir)
     input_dir = Path(args.input_dir)
@@ -162,20 +187,11 @@ def main():
     if rank == 0:
         print(f"Total shards: {len(all_shards)} | Shards per rank: ~{math.ceil(len(all_shards)/world_size)}")
 
-    def decode_sample(sample):
-        image = sample.get("jpg") or sample.get("png") or sample.get("jpeg") or sample.get("webp")
-        caption_raw = sample.get("txt", b"")
-        caption = caption_raw.decode("utf-8").strip() if isinstance(caption_raw, bytes) else str(caption_raw).strip()
-        key = sample.get("__key__", "")
-        if image is None:
-            return None
-        return transform(image), caption, key
-
     dataset = (
         wds.WebDataset(all_shards, shardshuffle=False, nodesplitter=wds.split_by_node)
         .decode("pil", handler=wds.ignore_and_continue)
-        .map(decode_sample, handler=wds.ignore_and_continue)
-        .select(lambda x: x is not None)
+        .map(functools.partial(decode_sample, transform=transform), handler=wds.ignore_and_continue)
+        .select(_not_none)
     )
     loader = wds.WebLoader(dataset, batch_size=args.batch_size, num_workers=2, collate_fn=list)
 
@@ -245,8 +261,11 @@ def main():
             "image_size": image_size,
             "source_dir": str(input_dir),
         }, indent=2))
+        # the empty caption's embedding, which training with load_frozen_encoders: false reads
+        # instead of loading the text encoder
+        save_null_text(text_encoder, output_dir / NULL_TEXT_FILE)
         print(f"\nAll ranks finished. Total output shards: {total_shards} in {output_dir}")
-        print(f"Wrote {output_dir / '_manifest.json'}")
+        print(f"Wrote {output_dir / '_manifest.json'} and {output_dir / NULL_TEXT_FILE}")
         dist.destroy_process_group() if world_size > 1 else None
 
 

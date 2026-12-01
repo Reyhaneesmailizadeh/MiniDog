@@ -7,13 +7,11 @@ Usage:
     ... --cfg-scale 1.5 2.0 3.0 6.0
 Also runs on a single GPU without torchrun (slower: all 26k samples on one device).
 """
-import os
 import argparse
 import dataclasses
 import math
 
 import torch
-import torch.distributed as dist
 from omegaconf import OmegaConf
 
 from minidog.config import Stage2Config
@@ -21,6 +19,7 @@ from minidog.eval import evaluate_generation_distributed, prepare_eval_datasets
 from minidog.transport import Sampler, create_transport, get_model_forward_fn, setup_text_encoder
 from minidog.utils.dist_utils import cleanup_distributed, setup_distributed
 from minidog.utils.model_utils import instantiate_from_config
+from minidog.utils.train_utils import get_autocast_kwargs
 
 
 def main():
@@ -33,13 +32,10 @@ def main():
     parser.add_argument("--precision", choices=["fp32", "bf16"], default="bf16")
     args = parser.parse_args()
 
-    rank, world_size, device = setup_distributed()
-    if not dist.is_initialized():  # single process: the eval still uses collectives, so open a 1-rank group
-        os.environ.setdefault("MASTER_ADDR", "127.0.0.1"); os.environ.setdefault("MASTER_PORT", "29511")
-        dist.init_process_group("nccl" if device.type == "cuda" else "gloo", rank=0, world_size=1)
+    rank, world_size, device = setup_distributed()  # one process needs no process group: the eval skips its collectives
     config: Stage2Config = OmegaConf.to_object(OmegaConf.merge(OmegaConf.structured(Stage2Config), OmegaConf.load(args.config)))
     config.post_process()
-    autocast_kwargs = dict(enabled=args.precision == "bf16", dtype=torch.bfloat16)
+    autocast_kwargs = get_autocast_kwargs(args, device)
 
     vae = instantiate_from_config(config.stage_1).to(device).eval()
     text_encoder = setup_text_encoder(config, rank, device)

@@ -5,18 +5,18 @@ from __future__ import annotations
 import logging
 import os
 from collections import defaultdict
+from pathlib import Path
 from typing import Dict, Optional
 
 import torch
-import torch.distributed as dist
 import wandb
-from torch.cuda.amp import autocast
 from torch.nn.parallel import DistributedDataParallel as DDP
 
 from minidog.config import Stage2Config
 from minidog.transport import encode_text, get_fixed_viz_batch_conditions, get_model_forward_fn, get_null_cond, sample_and_decode
 from minidog.utils import wandb_utils
 from minidog.utils.checkpoint import save_stage2_checkpoint
+from minidog.utils.dist_utils import barrier
 from minidog.utils.logging import save_eval_to_csv
 from minidog.utils.train_utils import update_ema
 
@@ -88,6 +88,10 @@ def train_one_epoch(
         logger.info(f"Saving checkpoint at epoch {epoch}...")
         ckpt_path = f"{checkpoint_dir}/ep-{epoch:07d}.pt"
         save_stage2_checkpoint(ckpt_path, global_step, epoch, ddp_model, ema_model, optimizer, scheduler)
+        keep = config.training.keep_last_checkpoints
+        if keep:
+            for old in sorted(Path(checkpoint_dir).glob("ep-*.pt"))[:-keep]:
+                old.unlink()
 
     #########################################################
     # Training loop
@@ -133,7 +137,7 @@ def train_one_epoch(
 
         repa_on = config.repa.use_repa
 
-        with autocast(**autocast_kwargs):
+        with torch.autocast(**autocast_kwargs):
             loss_dict = transport.training_losses(
                 ddp_model, z, model_kwargs, model_kwargs_null,
                 z_clean=z_clean,
@@ -238,7 +242,7 @@ def train_one_epoch(
                         for name, samples in samples_dict.items():
                             grid = wandb_utils.array2grid(samples)
                             wandb.log({name: wandb.Image(grid)}, step=global_step)
-            dist.barrier()
+            barrier()
             logger.info("Generating EMA samples done.")
             model.train() # set model back to train mode
 

@@ -27,15 +27,15 @@ from torchvision import transforms
 from tqdm.auto import tqdm
 
 from minidog.config import Stage2Config
-from minidog.data import prepare_unified_dataloader
+from minidog.data import cached_repa_dim, prepare_unified_dataloader
 from minidog.dinov2 import DINOv2Encoder
 from minidog.eval import prepare_eval_datasets
 from minidog.vae import VAE
 from minidog.engine import train_one_epoch
 from minidog.transport import Sampler, create_transport
-from minidog.transport import setup_text_encoder
+from minidog.transport import setup_cached_null_text_encoder, setup_text_encoder
 from minidog.utils.checkpoint import load_stage2_checkpoint, load_stage2_weights_only, save_stage2_checkpoint
-from minidog.utils.dist_utils import cleanup_distributed, main_process_first, setup_distributed
+from minidog.utils.dist_utils import SingleProcessModel, barrier, cleanup_distributed, main_process_first, setup_distributed
 from minidog.utils.model_utils import instantiate_from_config
 from minidog.utils.optim_utils import build_optimizer, build_scheduler
 from minidog.utils.resume_utils import configure_experiment_dirs, find_resume_checkpoint, save_worktree
@@ -74,7 +74,15 @@ def main():
     torch.cuda.manual_seed_all(seed)
 
     experiment_dir, checkpoint_dir, logger = configure_experiment_dirs(args, rank)
-    autocast_kwargs = get_autocast_kwargs(args)
+    autocast_kwargs = get_autocast_kwargs(args, device)
+    logger.info(f"Device: {device}, {world_size} process(es)")
+
+    load_frozen = config.training.load_frozen_encoders
+    if not load_frozen:
+        assert config.dataset.type == "latents", "training.load_frozen_encoders: false needs precomputed latents"
+        assert config.eval is None or config.eval.eval_interval == 0, (
+            "training.load_frozen_encoders: false leaves out the text encoder that FID evaluation during "
+            "training needs; set eval.eval_interval: 0 and run minidog.offline_eval after training")
 
     #########################################################
     # Data setup; train and eval
@@ -103,7 +111,7 @@ def main():
 
     # eval setup
     eval_datasets, eval_dir = None, None
-    if config.eval is not None:
+    if config.eval is not None and config.eval.eval_interval > 0:
         eval_datasets = prepare_eval_datasets(config.eval.datasets)
         eval_dir = config.eval.eval_dir
 
@@ -118,7 +126,11 @@ def main():
 
     # repa target encoder
     repa_target_encoder = None
-    if config.repa.use_repa:
+    if config.repa.use_repa and not load_frozen:
+        # the targets are cached, so only their feature size is needed
+        config.repa.z_dim = cached_repa_dim(config.dataset.data_dir)
+        logger.info(f"REPA target encoder not loaded; embed_dim={config.repa.z_dim} from the cached features")
+    elif config.repa.use_repa:
         with main_process_first(rank):
             if config.repa.encoder == "dinov3":
                 from minidog.dinov3 import DEFAULT_DINOV3_MODEL, DINOv3Encoder
@@ -148,8 +160,13 @@ def main():
             f"REPA target encoder: {config.repa.encoder}, embed_dim={repa_target_encoder.embed_dim}"
         )
 
-    # text encoder for text conditioning; None if not using text conditioning
-    text_encoder = setup_text_encoder(config, rank, device)
+    # text encoder for text conditioning; with load_frozen_encoders off, a stand-in that only
+    # knows the empty caption's saved embedding
+    if load_frozen:
+        text_encoder = setup_text_encoder(config, rank, device)
+    else:
+        text_encoder = setup_cached_null_text_encoder(config, config.dataset.data_dir, device)
+        logger.info("Text encoder not loaded; the empty caption's embedding comes from the cache")
 
     # prepare model params (must be called before model instantiation so that
     # condition_type, text_feature_dim, context_dim, repa z_dim etc. are set)
@@ -163,8 +180,13 @@ def main():
     ema_model.requires_grad_(False)
     ema_model.eval()
 
-    # ddp wrapper for stage2 model
-    ddp_model = DDP(model, device_ids=[device.index], broadcast_buffers=False, find_unused_parameters=False)
+    # ddp wrapper for stage2 model; a single process without a process group (e.g. on Apple's
+    # GPU) has no gradients to synchronize
+    if dist.is_initialized() and (device.type == "cuda" or world_size > 1):
+        ddp_model = DDP(model, device_ids=[device.index] if device.type == "cuda" else None,
+                        broadcast_buffers=False, find_unused_parameters=False)
+    else:
+        ddp_model = SingleProcessModel(model)
     model = ddp_model.module
     ddp_model.train()
     logger.info(f"Model Parameters: {sum(p.numel() for p in model.parameters())/1e6:.2f}M")
@@ -267,9 +289,10 @@ def main():
 
     # fixed state for consistent visualization across epochs (populated from first batch)
     num_viz_samples = min(micro_batch_size, 32)
+    gen_device = device if device.type == "cuda" else torch.device("cpu")
     viz_fixed = {
-        'zs': torch.randn(num_viz_samples, *latent_size, device=device, dtype=torch.float32,
-                           generator=torch.Generator(device=device).manual_seed(seed)),
+        'zs': torch.randn(num_viz_samples, *latent_size, device=gen_device, dtype=torch.float32,
+                           generator=torch.Generator(device=gen_device).manual_seed(seed)).to(device),
         'context': None,
         'attn_mask': None,
         'prompts': None,
@@ -278,7 +301,7 @@ def main():
     # On resume: restore fixed prompts from the saved CSV so visualizations stay
     # consistent with pre-crash samples. Only rank 0 needs this (it's the only
     # rank that generates fixed samples), and only for text conditioning.
-    if rank == 0 and config.conditioning.type == "text" and text_encoder is not None:
+    if rank == 0 and config.conditioning.type == "text" and load_frozen:
         prompts_path = os.path.join(experiment_dir, "fixed_prompts.csv")
         if os.path.exists(prompts_path):
             import csv
@@ -295,7 +318,7 @@ def main():
     #########################################################
     # Training loop
     #########################################################
-    dist.barrier()
+    barrier()
     for epoch in range(start_epoch, config.training.epochs):
         model.train()
 
@@ -335,7 +358,7 @@ def main():
         ckpt_path = f"{checkpoint_dir}/ep-{config.training.epochs:07d}.pt"
         save_stage2_checkpoint(ckpt_path, global_step, config.training.epochs, ddp_model, ema_model, optimizer, scheduler)
 
-    dist.barrier()
+    barrier()
     logger.info("Done!")
     cleanup_distributed()
 

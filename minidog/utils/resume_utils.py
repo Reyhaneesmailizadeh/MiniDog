@@ -9,6 +9,7 @@ import torch
 import torch.distributed as dist
 from omegaconf import OmegaConf
 
+from .dist_utils import barrier, local_rank_of
 from .wandb_utils import create_logger, initialize
 
 
@@ -30,8 +31,8 @@ def configure_experiment_dirs(args, rank) -> Tuple[str, str, logging.Logger]:
         logger = create_logger(None, 'minidog')
 
     # Multi-node support: each node's local_rank 0 creates dirs on its local filesystem
-    dist.barrier()
-    local_rank = int(os.environ.get("LOCAL_RANK", rank % torch.cuda.device_count()))
+    barrier()
+    local_rank = local_rank_of(rank)
     if local_rank == 0:
         os.makedirs(checkpoint_dir, exist_ok=True)
 

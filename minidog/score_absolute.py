@@ -25,6 +25,7 @@ from PIL import Image
 from tqdm import tqdm
 
 from minidog.score import _ensure_hpsv2_vocab
+from minidog.utils.dist_utils import default_device
 
 
 def collect(folder: Path):
@@ -83,7 +84,7 @@ def main() -> None:
     ap.add_argument("--output", type=Path, default=None, help="Optional JSON with per-image scores.")
     args = ap.parse_args()
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    device = default_device()  # CUDA, else Apple's GPU (MPS), else the CPU
     results = {}
     for folder in args.dirs:
         items = list(collect(folder))

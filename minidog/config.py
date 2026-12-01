@@ -87,9 +87,14 @@ class TrainingConfig:
     clip_grad: Optional[float] = None
     log_interval: int = 100
     checkpoint_interval: int = 4
+    keep_last_checkpoints: Optional[int] = None  # keep only the newest N periodic checkpoints (None: all)
     sample_every: int = 2500
     virtual_epoch_steps: Optional[int] = None
     grad_accum_steps: int = 1
+    # With precomputed latents the text encoder and the alignment encoder only serve FID
+    # evaluation and the empty caption; false keeps them out of memory (needs eval_interval: 0
+    # and dataset.type: latents) and reads the empty caption's embedding from the cache.
+    load_frozen_encoders: bool = True
     optimizer: OptimizerConfig = field(default_factory=OptimizerConfig)
     scheduler: Optional[SchedulerConfig] = None
     image_size: int = 256

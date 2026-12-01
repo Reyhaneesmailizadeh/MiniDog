@@ -17,6 +17,7 @@ from torchvision import transforms
 from tqdm import tqdm
 
 from minidog.data import DogsWebDataset
+from minidog.utils.dist_utils import default_device
 
 
 @torch.no_grad()
@@ -28,7 +29,7 @@ def main():
     parser.add_argument("--batch-size", type=int, default=64)
     parser.add_argument("--num-workers", type=int, default=4)
     args = parser.parse_args()
-    device = "cuda" if torch.cuda.is_available() else "cpu"
+    device = default_device()  # CUDA, else Apple's GPU (MPS), else the CPU
 
     transform = transforms.Compose([
         transforms.Resize(args.image_size, interpolation=transforms.InterpolationMode.BICUBIC),

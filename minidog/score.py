@@ -17,6 +17,8 @@ import torch
 from PIL import Image
 from tqdm import tqdm
 
+from minidog.utils.dist_utils import default_device
+
 
 def load_pairs(dir_a: Path, dir_b: Path):
     """Yield (breed, caption, image_a, image_b) for every caption present in both folders."""
@@ -99,7 +101,7 @@ def main():
     parser.add_argument("--b", required=True, type=Path, help="Comparison folder, e.g. SFT samples.")
     parser.add_argument("--output", type=Path, default=None, help="Optional JSON with per-pair scores.")
     args = parser.parse_args()
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    device = default_device()  # CUDA, else Apple's GPU (MPS), else the CPU
     label_a, label_b = args.a.name, args.b.name
 
     pairs = list(load_pairs(args.a, args.b))

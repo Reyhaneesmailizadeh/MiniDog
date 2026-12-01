@@ -12,7 +12,8 @@ dependencies = [
   "pillow==12.0.0",
   "scipy==1.15.3",
   "timm==0.9.16",
-  "torch==2.10.0+cu128",
+  "torch==2.10.0+cu128; sys_platform == 'linux'",
+  "torch==2.10.0; sys_platform == 'darwin'",       # macOS: PyPI build with Apple's GPU (MPS)
   "torch-fidelity==0.3.0",
   "torchvision==0.25.0",
   "tqdm==4.67.1",
@@ -27,10 +28,11 @@ dependencies = [
 [tool.uv]
 environments = [
     "sys_platform == 'linux'",
+    "sys_platform == 'darwin' and platform_machine == 'arm64'",   # Apple silicon Macs
 ]
 
 [tool.uv.sources]
-torch = [{ index = "pytorch-cu128" }]
+torch = [{ index = "pytorch-cu128", marker = "sys_platform == 'linux'" }]
 
 [[tool.uv.index]]
 name = "pytorch-cu128"

@@ -16,6 +16,7 @@ from omegaconf import OmegaConf
 from minidog.config import Stage2Config
 from minidog.utils.model_utils import instantiate_from_config
 from minidog.eval import fid_from_moments
+from minidog.utils.dist_utils import default_device
 from torchmetrics.image import StructuralSimilarityIndexMeasure
 from torchmetrics.image.lpip import LearnedPerceptualImagePatchSimilarity
 
@@ -27,7 +28,7 @@ a = ap.parse_args()
 
 SHARDS = sorted(glob.glob("data/dog-t2i-diffusion-data/dogs_recaptioned_wds/*.tar"))
 REF    = "data/dog-t2i-diffusion-data/dogs_recaptioned_stats.npz"
-dev    = torch.device("cuda")
+dev    = default_device()
 tf = transforms.Compose([
     transforms.Resize(256, interpolation=transforms.InterpolationMode.BICUBIC),
     transforms.CenterCrop(256),

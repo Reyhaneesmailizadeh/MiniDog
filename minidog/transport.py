@@ -2,14 +2,25 @@
 from __future__ import annotations
 
 import dataclasses
+import gc
+import os
 import torch
 import torch.nn.functional as F
 from copy import deepcopy
 from functools import partial
 from minidog.config import GuidanceConfig
 from minidog.text_encoder import TextEncoder
-from minidog.utils.dist_utils import main_process_first
-from torch.cuda.amp import autocast
+from minidog.utils.dist_utils import empty_device_cache, main_process_first
+
+NULL_TEXT_FILE = "null_text.pt"  # the empty caption's embedding, saved next to a cache of precomputed latents
+DECODE_CHUNK = 2  # latents decoded at a time; the decoder's activations dominate sampling memory
+
+
+def decode_in_chunks(vae, latents, chunk=DECODE_CHUNK):
+    """vae.decode a few latents at a time. Each image is decoded independently, so this gives the
+    same images as one call, with a fraction of the decoder's peak memory (about 0.25 GB per
+    256x256 image in fp32)."""
+    return torch.cat([vae.decode(c) for c in latents.split(chunk)])
 
 
 def apply_cfg_dropout(model_conds, model_conds_null, cfg_dropout_prob=0.1):
@@ -32,6 +43,50 @@ def setup_text_encoder(config, rank, device):
     """Build the text encoder and set config.conditioning.context_dim from it."""
     with main_process_first(rank):
         text_encoder = TextEncoder(**dataclasses.asdict(config.conditioning.text_encoder)).to(device)
+    config.conditioning.context_dim = text_encoder.feature_dim
+    return text_encoder
+
+
+class CachedNullTextEncoder:
+    """Stands in for the text encoder when training on cached caption embeddings. The only
+    text training then still encodes is the empty caption (for CFG dropout and the guided
+    sample grids), so this returns its saved embedding and Qwen3 never has to be in memory."""
+
+    def __init__(self, tokens: torch.Tensor, attention_mask: torch.Tensor):
+        self.tokens, self.attention_mask = tokens, attention_mask  # [1, seq_len, dim], [1, seq_len]
+        self.feature_dim = tokens.shape[-1]
+
+    def __call__(self, texts):
+        if any(t != "" for t in texts):
+            raise RuntimeError("the text encoder is not loaded (training.load_frozen_encoders: false), "
+                               "so only the empty caption can be encoded")
+        n = len(texts)
+        return {"tokens": self.tokens.expand(n, -1, -1), "attention_mask": self.attention_mask.expand(n, -1)}
+
+
+def save_null_text(text_encoder, path):
+    """Encode the empty caption once and save it for CachedNullTextEncoder."""
+    with torch.no_grad():
+        out = text_encoder([""])
+    torch.save({"tokens": out["tokens"].float().cpu(), "attention_mask": out["attention_mask"].cpu(),
+                "model_name": text_encoder.model_name, "max_length": text_encoder.max_length}, path)
+
+
+def setup_cached_null_text_encoder(config, data_dir, device):
+    """CachedNullTextEncoder from data_dir/null_text.pt; sets config.conditioning.context_dim.
+    Caches made before null_text.pt existed get it now, from a one-off encoding on the CPU."""
+    path = os.path.join(data_dir, NULL_TEXT_FILE)
+    text_cfg = config.conditioning.text_encoder
+    if not os.path.exists(path):
+        text_encoder = TextEncoder(**dataclasses.asdict(text_cfg))
+        save_null_text(text_encoder, path)
+        del text_encoder
+        gc.collect()
+    saved = torch.load(path, map_location="cpu")
+    if (saved["model_name"], saved["max_length"]) != (text_cfg.model_name, text_cfg.max_length):
+        raise ValueError(f"{path} was made with {saved['model_name']} at {saved['max_length']} tokens, "
+                         f"but the config uses {text_cfg.model_name} at {text_cfg.max_length}")
+    text_encoder = CachedNullTextEncoder(saved["tokens"].to(device), saved["attention_mask"].to(device))
     config.conditioning.context_dim = text_encoder.feature_dim
     return text_encoder
 
@@ -65,11 +120,13 @@ def sample_and_decode(zs, context, attn_mask, eval_sampler, model_fn, sample_mod
 
     kwargs = deepcopy(sample_model_kwargs)
     kwargs.update(context=context, attn_mask=attn_mask)
-    with autocast(**autocast_kwargs):
+    with torch.autocast(**autocast_kwargs):
         samples = eval_sampler(zs, model_fn, **kwargs)[-1]
         if use_guidance:
             samples = samples.chunk(2, dim=0)[0]
-    return vae.decode(samples).cpu().float()
+    images = decode_in_chunks(vae, samples).cpu().float()
+    empty_device_cache(samples.device)  # hand the decoder's memory back instead of keeping it reserved
+    return images
 
 
 def _expand_t(t, x):

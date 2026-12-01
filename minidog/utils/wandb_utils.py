@@ -53,7 +53,7 @@ def create_logger(logging_dir: str, logger_name: str) -> logging.Logger:
     return logger
 
 def is_main_process():
-    return dist.get_rank() == 0
+    return not dist.is_initialized() or dist.get_rank() == 0
 
 def namespace_to_dict(namespace):
     return {

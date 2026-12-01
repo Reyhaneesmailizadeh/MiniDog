@@ -47,8 +47,8 @@ def update_ema(ema_model, model, decay=0.9999):
         ema_params[name].mul_(decay).add_(param.data, alpha=1 - decay)
 
 
-def get_autocast_kwargs(args) -> dict:
-    """Get autocast kwargs for bf16 or fp32 precision."""
+def get_autocast_kwargs(args, device: torch.device) -> dict:
+    """torch.autocast kwargs for bf16 or fp32 precision on `device` (cuda, mps or cpu)."""
     if args.precision == "bf16":
-        return dict(enabled=True, dtype=torch.bfloat16)
-    return dict(enabled=False)
+        return dict(device_type=device.type, enabled=True, dtype=torch.bfloat16)
+    return dict(device_type=device.type, enabled=False)
