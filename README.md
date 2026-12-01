@@ -227,6 +227,10 @@ configs that are not in the paper, and every path, are listed in [`configs/READM
 
 ## Training on a Mac (Apple silicon, 48 GB)
 
+> [!IMPORTANT]
+> The Mac code lives on the [`mac`](https://github.com/Reyhaneesmailizadeh/MiniDog/tree/mac) branch.
+> Clone that branch (`git clone -b mac ...`, as below) to run on a Mac; `main` runs on NVIDIA GPUs only.
+
 > [!NOTE]
 > It runs the best recipe on a Mac's GPU (PyTorch's MPS backend)
 > within 48 GB of shared memory, with the same 256-image updates as the paper:
@@ -256,7 +260,7 @@ configs that are not in the paper, and every path, are listed in [`configs/READM
 **Install and download.** `uv` installs Python 3.13 and the macOS build of PyTorch.
 
 ```bash
-git clone https://github.com/Reyhaneesmailizadeh/minidog && cd minidog
+git clone -b mac https://github.com/Reyhaneesmailizadeh/MiniDog && cd MiniDog   # the mac branch
 curl -LsSf https://astral.sh/uv/install.sh | sh   # skip if you already have uv
 uv sync
 
